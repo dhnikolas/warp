@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,10 +42,26 @@ type Traffic struct {
 	transferredOutSum          atomic.Int64
 }
 
+type routeEntry struct {
+	prefix netip.Prefix
+	proto  Protocol
+}
+
 type Routes struct {
-	list    map[string]Protocol
-	gateway string
-	mutex   sync.RWMutex
+	list     map[string]Protocol
+	prefixes []routeEntry
+	gateway  string
+	mutex    sync.RWMutex
+}
+
+func parseRoutePrefix(s string) (netip.Prefix, bool) {
+	if p, err := netip.ParsePrefix(s); err == nil {
+		return p.Masked(), true
+	}
+	if a, err := netip.ParseAddr(s); err == nil {
+		return netip.PrefixFrom(a, a.BitLen()), true
+	}
+	return netip.Prefix{}, false
 }
 
 type Protocol interface {
@@ -129,6 +146,7 @@ func newTunTransportHandler(routes *Routes, traffic *Traffic, protocols []Protoc
 
 func (h *tunTransportHandler) run(ctx context.Context) {
 	for {
+		stopped := false
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
@@ -142,9 +160,12 @@ func (h *tunTransportHandler) run(ctx context.Context) {
 			case conn := <-h.udpQueue:
 				go h.handleUDPConn(ctx, conn)
 			case <-h.closeCh:
-				return
+				stopped = true
 			}
 		}()
+		if stopped {
+			return
+		}
 	}
 }
 
@@ -237,8 +258,18 @@ func (r *Routes) get(route string) any {
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
 
+	if addr, err := netip.ParseAddr(route); err == nil {
+		for _, entry := range r.prefixes {
+			if entry.prefix.Contains(addr) {
+				return entry.proto
+			}
+		}
+		return nil
+	}
+
+	routeIP := ipaddr.NewIPAddressString(route)
 	for k, v := range r.list {
-		if ipaddr.NewIPAddressString(k).Contains(ipaddr.NewIPAddressString(route)) {
+		if ipaddr.NewIPAddressString(k).Contains(routeIP) {
 			return v
 		}
 	}
@@ -250,11 +281,21 @@ func (r *Routes) add(ip string, hand Protocol) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 
-	for k := range r.list {
-		if ipaddr.NewIPAddressString(k).Contains(ipaddr.NewIPAddressString(ip)) {
-			slog.Debug("add route", "ip", ip, "exists", k)
+	if prefix, ok := parseRoutePrefix(ip); ok {
+		for _, entry := range r.prefixes {
+			if entry.prefix.Contains(prefix.Addr()) && entry.prefix.Bits() <= prefix.Bits() {
+				slog.Debug("add route", "ip", ip, "exists", entry.prefix.String())
 
-			return
+				return
+			}
+		}
+	} else {
+		for k := range r.list {
+			if ipaddr.NewIPAddressString(k).Contains(ipaddr.NewIPAddressString(ip)) {
+				slog.Debug("add route", "ip", ip, "exists", k)
+
+				return
+			}
 		}
 	}
 
@@ -265,6 +306,9 @@ func (r *Routes) add(ip string, hand Protocol) {
 	}
 
 	r.list[ip] = hand
+	if prefix, ok := parseRoutePrefix(ip); ok {
+		r.prefixes = append(r.prefixes, routeEntry{prefix: prefix, proto: hand})
+	}
 
 	slog.Info("add route", "ip", ip)
 }
@@ -360,10 +404,11 @@ func (t *Service) ListenAndServe(ctx context.Context, protocols []Protocol, ipv6
 }
 
 func (h *tunTransportHandler) handleDNS(ctx context.Context, conn net.Conn) {
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 
 	b := make([]byte, 1024)
 

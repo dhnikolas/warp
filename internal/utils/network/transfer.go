@@ -115,13 +115,19 @@ func List() []*PipeGroup {
 	return groups
 }
 
-func universalCopy(proto *atomic.Uint32, conn1, conn2 net.Conn) error {
-	buf := make([]byte, 32*1024)
-	protoDetected := false
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
 
-	if proto == nil {
-		protoDetected = true
-	}
+func universalCopy(proto *atomic.Uint32, conn1, conn2 net.Conn) error {
+	bufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufPtr)
+	buf := *bufPtr
+
+	protoDetected := proto == nil
 
 	for {
 		n, err := conn1.Read(buf)
@@ -134,11 +140,14 @@ func universalCopy(proto *atomic.Uint32, conn1, conn2 net.Conn) error {
 		}
 
 		if !protoDetected {
-			go func() {
-				protoDetected = true
-				id := detectProtocol(buf)
+			protoDetected = true
+			sampleLen := n
+			if sampleLen > 512 {
+				sampleLen = 512
+			}
+			if id := detectProtocol(buf[:sampleLen]); id != 0 {
 				proto.Store(id)
-			}()
+			}
 		}
 
 		_, writeErr := conn2.Write(buf[:n])

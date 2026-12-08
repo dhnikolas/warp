@@ -111,7 +111,7 @@ func randomArt() string {
 func animateBanner(g *gocui.Gui, done <-chan struct{}) {
 	cl := 51
 
-	ticker := time.NewTicker(75 * time.Millisecond)
+	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {

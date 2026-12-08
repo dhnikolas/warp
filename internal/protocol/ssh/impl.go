@@ -138,37 +138,44 @@ func (p *Protocol) FixedIPs() []string {
 
 func (p *Protocol) LookupHost(_ context.Context, req *dns.Msg) *dns.Msg {
 	for _, addr := range p.dns {
-		dnsConn, err := p.dial("tcp", addr+":53")
-		if err != nil {
-			slog.Error("handle dns req", append([]any{"server", addr, "error", err}, log.DNSAttrs(req)...)...)
+		rsp, ok := func() (*dns.Msg, bool) {
+			dnsConn, err := p.dial("tcp", addr+":53")
+			if err != nil {
+				slog.Error("handle dns req", append([]any{"server", addr, "error", err}, log.DNSAttrs(req)...)...)
 
-			continue
+				return nil, false
+			}
+
+			co := &dns.Conn{Conn: dnsConn}
+			defer co.Close()
+
+			_ = co.SetDeadline(time.Now().Add(5 * time.Second))
+
+			err = co.WriteMsg(req)
+			if err != nil {
+				slog.Error("write dns req", append([]any{"server", addr, "error", err}, log.DNSAttrs(req)...)...)
+
+				return nil, false
+			}
+
+			rsp, err := co.ReadMsg()
+			if err != nil {
+				slog.Error("read dns req", append([]any{"server", addr, "error", err}, log.DNSAttrs(req)...)...)
+
+				return nil, false
+			}
+
+			slog.Debug("handle dns req", append([]any{"server", addr}, log.DNSAttrs(req)...)...)
+
+			if len(rsp.Answer) == 0 {
+				return nil, false
+			}
+
+			return rsp, true
+		}()
+		if ok {
+			return rsp
 		}
-
-		co := new(dns.Conn)
-		co.Conn = dnsConn
-
-		err = co.WriteMsg(req)
-		if err != nil {
-			slog.Error("write dns req", append([]any{"server", addr, "error", err}, log.DNSAttrs(req)...)...)
-
-			continue
-		}
-
-		rsp, err := co.ReadMsg()
-		if err != nil {
-			slog.Error("read dns req", append([]any{"server", addr, "error", err}, log.DNSAttrs(req)...)...)
-
-			continue
-		}
-
-		slog.Debug("handle dns req", append([]any{"server", addr}, log.DNSAttrs(req)...)...)
-
-		if len(rsp.Answer) == 0 {
-			continue
-		}
-
-		return rsp
 	}
 
 	return req
