@@ -21,7 +21,7 @@ func setupPipes(g *gocui.Gui, done <-chan struct{}, maxX, maxY int) error {
 		v.Title = " Pipes "
 
 		go func() {
-			ticker := time.NewTicker(250 * time.Millisecond)
+			ticker := time.NewTicker(500 * time.Millisecond)
 			defer ticker.Stop()
 
 			for {

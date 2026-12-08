@@ -18,6 +18,11 @@ import (
 	"github.com/merzzzl/warp/internal/utils/network"
 )
 
+const (
+	dialTimeout = 10 * time.Second
+	dnsTimeout  = 5 * time.Second
+)
+
 type Config struct {
 	User     string   `yaml:"user"`
 	Password string   `yaml:"password"`
@@ -28,13 +33,23 @@ type Config struct {
 }
 
 type Protocol struct {
-	host    string
-	dialer  proxy.Dialer
-	auth    *proxy.Auth
-	domains []string
-	dns     []string
-	ips     []string
-	mx      sync.Mutex
+	host     string
+	dialer   proxy.Dialer
+	dialerMu sync.RWMutex
+	auth     *proxy.Auth
+	domains  []string
+	dns      []string
+	ips      []string
+	mx       sync.Mutex
+}
+
+func newSOCKS5Dialer(host string, auth *proxy.Auth) (proxy.Dialer, error) {
+	baseDialer := &net.Dialer{
+		Timeout:   dialTimeout,
+		KeepAlive: 30 * time.Second,
+	}
+
+	return proxy.SOCKS5("tcp", host, auth, baseDialer)
 }
 
 func New(cfg *Config) (*Protocol, error) {
@@ -47,7 +62,7 @@ func New(cfg *Config) (*Protocol, error) {
 		}
 	}
 
-	dialer, err := proxy.SOCKS5("tcp", cfg.Host, auth, proxy.Direct)
+	dialer, err := newSOCKS5Dialer(cfg.Host, auth)
 	if err != nil {
 		return nil, err
 	}
@@ -64,11 +79,18 @@ func New(cfg *Config) (*Protocol, error) {
 	}, nil
 }
 
+func (p *Protocol) getDialer() proxy.Dialer {
+	p.dialerMu.RLock()
+	d := p.dialer
+	p.dialerMu.RUnlock()
+	return d
+}
+
 func (p *Protocol) dial(n, addr string) (net.Conn, error) {
 	for i := 0; ; i++ {
 		slog.Debug("open dial", "attempt", strconv.Itoa(i), "dest", addr, "type", n)
 
-		conn, err := p.dialer.Dial(n, addr)
+		conn, err := p.getDialer().Dial(n, addr)
 		if err == nil || i == 2 {
 			return conn, err
 		}
@@ -85,7 +107,7 @@ func (p *Protocol) dial(n, addr string) (net.Conn, error) {
 			continue
 		}
 
-		dialer, err := proxy.SOCKS5("tcp", p.host, p.auth, proxy.Direct)
+		dialer, err := newSOCKS5Dialer(p.host, p.auth)
 		if err != nil {
 			slog.Error("failed to open socks5 tunnel", "error", err)
 
@@ -94,7 +116,9 @@ func (p *Protocol) dial(n, addr string) (net.Conn, error) {
 			return nil, err
 		}
 
+		p.dialerMu.Lock()
 		p.dialer = dialer
+		p.dialerMu.Unlock()
 
 		p.mx.Unlock()
 
@@ -110,39 +134,46 @@ func (p *Protocol) FixedIPs() []string {
 	return p.ips
 }
 
+func (p *Protocol) lookupServer(addr string, req *dns.Msg) (*dns.Msg, bool) {
+	dnsConn, err := p.dial("tcp", addr+":53")
+	if err != nil {
+		slog.Error("handle dns req", append([]any{"server", addr, "error", err}, log.DNSAttrs(req)...)...)
+
+		return nil, false
+	}
+
+	co := &dns.Conn{Conn: dnsConn}
+	defer co.Close()
+
+	_ = co.SetDeadline(time.Now().Add(dnsTimeout))
+
+	if err := co.WriteMsg(req); err != nil {
+		slog.Error("write dns req", append([]any{"server", addr, "error", err}, log.DNSAttrs(req)...)...)
+
+		return nil, false
+	}
+
+	rsp, err := co.ReadMsg()
+	if err != nil {
+		slog.Error("read dns req", append([]any{"server", addr, "error", err}, log.DNSAttrs(req)...)...)
+
+		return nil, false
+	}
+
+	slog.Debug("handle dns req", append([]any{"server", addr}, log.DNSAttrs(req)...)...)
+
+	if len(rsp.Answer) == 0 {
+		return nil, false
+	}
+
+	return rsp, true
+}
+
 func (p *Protocol) LookupHost(_ context.Context, req *dns.Msg) *dns.Msg {
 	for _, addr := range p.dns {
-		dnsConn, err := p.dial("tcp", addr+":53")
-		if err != nil {
-			slog.Error("handle dns req", append([]any{"server", addr, "error", err}, log.DNSAttrs(req)...)...)
-
-			continue
+		if rsp, ok := p.lookupServer(addr, req); ok {
+			return rsp
 		}
-
-		co := new(dns.Conn)
-		co.Conn = dnsConn
-
-		err = co.WriteMsg(req)
-		if err != nil {
-			slog.Error("write dns req", append([]any{"server", addr, "error", err}, log.DNSAttrs(req)...)...)
-
-			continue
-		}
-
-		rsp, err := co.ReadMsg()
-		if err != nil {
-			slog.Error("read dns req", append([]any{"server", addr, "error", err}, log.DNSAttrs(req)...)...)
-
-			continue
-		}
-
-		slog.Debug("handle dns req", append([]any{"server", addr}, log.DNSAttrs(req)...)...)
-
-		if len(rsp.Answer) == 0 {
-			continue
-		}
-
-		return rsp
 	}
 
 	return req
