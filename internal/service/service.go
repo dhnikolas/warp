@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"net"
 	"strings"
 	"sync"
@@ -15,14 +17,14 @@ import (
 	"github.com/xjasonlyu/tun2socks/v2/core/device/tun"
 	"github.com/xjasonlyu/tun2socks/v2/core/option"
 
-	"github.com/merzzzl/warp/internal/protocol/local"
 	"github.com/merzzzl/warp/internal/utils/log"
 	"github.com/merzzzl/warp/internal/utils/sys"
 )
 
 type Config struct {
-	Name string
-	IP   string
+	Name     string `yaml:"name"`
+	IP       string `yaml:"ip"`
+	ServeDNS bool   `yaml:"serve_dns"`
 }
 
 type trafficConn struct {
@@ -46,6 +48,7 @@ type Routes struct {
 }
 
 type Protocol interface {
+	Domains() []string
 	LookupHost(ctx context.Context, req *dns.Msg) *dns.Msg
 }
 
@@ -70,16 +73,19 @@ type tunTransportHandler struct {
 	routes    *Routes
 	traffic   *Traffic
 	protocols []Protocol
+	ipv6      bool
+	allDNS    bool
 }
 
 type Service struct {
-	routes  *Routes
-	traffic *Traffic
-	name    string
-	addr    string
+	routes   *Routes
+	traffic  *Traffic
+	serveDNS bool
+	name     string
+	addr     string
 }
 
-var defaultMTU uint32 = 1480
+var defaultMTU uint32 = 1280
 
 // New create a tun device and return the Tunnel.
 func New(config *Config) (*Service, error) {
@@ -93,22 +99,25 @@ func New(config *Config) (*Service, error) {
 	}
 
 	s := &Service{
-		name:    config.Name,
-		addr:    config.IP,
-		routes:  routes,
-		traffic: traffic,
+		name:     config.Name,
+		addr:     config.IP,
+		routes:   routes,
+		traffic:  traffic,
+		serveDNS: config.ServeDNS,
 	}
 
 	return s, nil
 }
 
-func newTunTransportHandler(routes *Routes, traffic *Traffic, protocols []Protocol, addr string) *tunTransportHandler {
+func newTunTransportHandler(routes *Routes, traffic *Traffic, protocols []Protocol, addr string, ipv6, serveDNS bool) *tunTransportHandler {
 	handler := &tunTransportHandler{
 		tcpQueue:  make(chan adapter.TCPConn, 128),
 		udpQueue:  make(chan adapter.UDPConn, 128),
 		closeCh:   make(chan struct{}, 1),
 		protocols: protocols,
 		addr:      addr,
+		ipv6:      ipv6,
+		allDNS:    serveDNS,
 	}
 
 	handler.TransportHandler = handler
@@ -123,7 +132,7 @@ func (h *tunTransportHandler) run(ctx context.Context) {
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
-					log.Error().Msgf("SYS", "transport panic: %v", r)
+					slog.Error(fmt.Sprintf("transport panic: %v", r))
 				}
 			}()
 
@@ -150,8 +159,7 @@ func (h *tunTransportHandler) HandleUDP(conn adapter.UDPConn) { h.udpQueue <- co
 func (h *tunTransportHandler) handleTCPConn(ctx context.Context, conn adapter.TCPConn) {
 	defer conn.Close()
 
-	sip := strings.Split(conn.LocalAddr().String(), ":")
-	if sip[0] == h.addr && sip[1] == "53" {
+	if conn.ID().LocalPort == 53 && conn.ID().LocalAddress.String() == h.addr {
 		h.handleDNS(ctx, conn)
 
 		return
@@ -165,14 +173,13 @@ func (h *tunTransportHandler) handleTCPConn(ctx context.Context, conn adapter.TC
 		}
 	}
 
-	log.Warn().Msgf("TUN", "no handler for tcp connection to: %s", conn.LocalAddr())
+	slog.Warn(fmt.Sprintf("no handler for tcp connection to: %s", conn.LocalAddr()))
 }
 
 func (h *tunTransportHandler) handleUDPConn(ctx context.Context, conn adapter.UDPConn) {
 	defer conn.Close()
 
-	sip := strings.Split(conn.LocalAddr().String(), ":")
-	if sip[0] == h.addr && sip[1] == "53" {
+	if conn.ID().LocalPort == 53 && conn.ID().LocalAddress.String() == h.addr {
 		h.handleDNS(ctx, conn)
 
 		return
@@ -186,7 +193,7 @@ func (h *tunTransportHandler) handleUDPConn(ctx context.Context, conn adapter.UD
 		}
 	}
 
-	log.Warn().Msgf("TUN", "no handler for udp connection to: %s", conn.LocalAddr())
+	slog.Warn(fmt.Sprintf("no handler for udp connection to: %s", conn.LocalAddr()))
 }
 
 // GetRoutes returns Routes.
@@ -245,25 +252,25 @@ func (r *Routes) add(ip string, hand Protocol) {
 
 	for k := range r.list {
 		if ipaddr.NewIPAddressString(k).Contains(ipaddr.NewIPAddressString(ip)) {
-			log.Debug().Str("ip", ip).Str("exists", k).Msg("TUN", "add route")
+			slog.Debug("add route", "ip", ip, "exists", k)
 
 			return
 		}
 	}
 
 	if err := sys.AddRoute(ip, r.gateway); err != nil {
-		log.Error().Err(err).Str("ip", ip).Msg("TUN", "add route")
+		slog.Error("add route", "error", err, "ip", ip)
 
 		return
 	}
 
 	r.list[ip] = hand
 
-	log.Info().Str("ip", ip).Msg("TUN", "add route")
+	slog.Info("add route", "ip", ip)
 }
 
 // ListenAndServe listens on the given address and serves DNS requests using the provided resolvers.
-func (t *Service) ListenAndServe(ctx context.Context, protocols []Protocol) error {
+func (t *Service) ListenAndServe(ctx context.Context, protocols []Protocol, ipv6 bool) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -272,7 +279,7 @@ func (t *Service) ListenAndServe(ctx context.Context, protocols []Protocol) erro
 		return err
 	}
 
-	handler := newTunTransportHandler(t.routes, t.traffic, protocols, t.addr)
+	handler := newTunTransportHandler(t.routes, t.traffic, protocols, t.addr, ipv6, t.serveDNS)
 
 	coreStack, err := core.CreateStack(&core.Config{
 		LinkEndpoint:     dev,
@@ -288,17 +295,44 @@ func (t *Service) ListenAndServe(ctx context.Context, protocols []Protocol) erro
 		return err
 	}
 
-	if err := sys.SetDNS([]string{t.addr}); err != nil {
-		return err
+	for _, p := range protocols {
+		domains := p.Domains()
+		if len(domains) == 0 {
+			continue
+		}
+
+		if t.serveDNS {
+			if err := sys.LSetDNS([]string{t.addr}); err != nil {
+				return err
+			}
+
+			defer func() {
+				if err := sys.LRestoreDNS(); err != nil {
+					slog.Error("restore dns", "error", err)
+				}
+			}()
+		} else {
+			for i := range domains {
+				if err := sys.SetDNS(t.addr, domains[i]); err != nil {
+					return err
+				}
+
+				defer func(domain string) {
+					if err := sys.RestoreDNS(domain); err != nil {
+						slog.Error("restore dns", "error", err)
+					}
+				}(domains[i])
+			}
+		}
 	}
 
-	log.Info().Str("host", t.addr+":53").Msg("TUN", "start tun interface")
-	defer log.Info().Str("host", t.addr+":53").Msg("TUN", "stop tun interface")
+	slog.Info("start tun interface", "host", t.addr+":53")
+	defer slog.Info("stop tun interface", "host", t.addr+":53")
 
 	go handler.run(ctx)
 
-	log.Info().Str("host", t.addr+":53").Msg("DNS", "start dns server")
-	defer log.Info().Str("host", t.addr+":53").Msg("DNS", "stop dns server")
+	slog.Info("start dns server", "host", t.addr+":53")
+	defer slog.Info("stop dns server", "host", t.addr+":53")
 
 	for _, protocol := range protocols {
 		if p, ok := protocol.(protocolFixedIPs); ok {
@@ -311,20 +345,16 @@ func (t *Service) ListenAndServe(ctx context.Context, protocols []Protocol) erro
 	<-ctx.Done()
 
 	if err := sys.DeleteTun(t.name); err != nil {
-		log.Error().Err(err).Msg("TUN", "delete tun")
+		slog.Error("delete tun", "error", err)
 	}
 
 	coreStack.Close()
 
 	if err := dev.Close(); err != nil {
-		log.Error().Err(err).Msg("TUN", "close device")
+		slog.Error("close device", "error", err)
 	}
 
 	handler.finish()
-
-	if err := sys.RestoreDNS(t.addr); err != nil {
-		log.Error().Err(err).Msg("DNS", "restore dns")
-	}
 
 	return nil
 }
@@ -339,7 +369,7 @@ func (h *tunTransportHandler) handleDNS(ctx context.Context, conn net.Conn) {
 
 	n, err := conn.Read(b)
 	if err != nil {
-		log.Warn().Err(err).Msg("DNS", "read msg")
+		slog.Warn("read msg", "error", err)
 
 		return
 	}
@@ -350,32 +380,24 @@ func (h *tunTransportHandler) handleDNS(ctx context.Context, conn net.Conn) {
 
 	err = msg.Unpack(b)
 	if err != nil {
-		log.Warn().Err(err).Msg("DNS", "unpack msg")
+		slog.Warn("unpack msg", "error", err)
 
 		return
 	}
 
 	b, err = h.serveDNS(ctx, msg).Pack()
 	if err != nil {
-		log.Debug().Err(err).Msg("DNS", "serve dns")
+		slog.Debug("serve dns", "error", err)
 
 		return
 	}
 
 	_, err = conn.Write(b)
 	if err != nil {
-		log.Warn().Err(err).Msg("DNS", "write dns")
+		slog.Warn("write dns", "error", err)
 
 		return
 	}
-}
-
-func isArpaRequest(req *dns.Msg) bool {
-	if len(req.Question) == 0 {
-		return false
-	}
-
-	return strings.HasSuffix(req.Question[0].Name, ".arpa.")
 }
 
 func isIPV6Request(req *dns.Msg) bool {
@@ -396,42 +418,64 @@ func emptyResponse(req *dns.Msg) *dns.Msg {
 }
 
 func (h *tunTransportHandler) serveDNS(ctx context.Context, req *dns.Msg) *dns.Msg {
-	if isArpaRequest(req) {
-		return req
-	}
+	if !h.ipv6 && isIPV6Request(req) {
+		slog.Debug("drop ipv6 request")
 
-	if isIPV6Request(req) {
 		return emptyResponse(req)
 	}
 
 	for _, protocol := range h.protocols {
-		rsp := protocol.LookupHost(ctx, req)
+		var isAllow bool
+
+		for _, domain := range protocol.Domains() {
+			if strings.HasSuffix(req.Question[0].Name, domain+".") {
+				isAllow = true
+			}
+		}
+
+		if !isAllow {
+			continue
+		}
+
+		rsp := protocol.LookupHost(ctx, req.Copy())
 
 		if len(rsp.Answer) == 0 {
 			continue
 		}
 
-		if _, ok := protocol.(*local.Protocol); !ok {
-			log.Info().DNS(rsp).Msg("DNS", "resolve host")
+		slog.Info("resolve host", log.DNSAttrs(rsp)...)
 
-			if protocol, ok := protocol.(protocolFixedIPs); ok {
-				if len(protocol.FixedIPs()) > 0 {
-					log.Debug().DNS(rsp).Msg("DNS", "use fixed ips")
+		if protocol, ok := protocol.(protocolFixedIPs); ok {
+			if len(protocol.FixedIPs()) > 0 {
+				slog.Debug("use fixed ips", log.DNSAttrs(rsp)...)
 
-					return rsp
-				}
+				return rsp
 			}
+		}
 
-			for _, ans := range rsp.Answer {
-				if a, ok := ans.(*dns.A); ok {
-					h.routes.add(a.A.String(), protocol)
-				}
+		for _, ans := range rsp.Answer {
+			if a, ok := ans.(*dns.A); ok {
+				h.routes.add(a.A.String(), protocol)
 			}
-		} else {
-			log.Debug().DNS(rsp).Msg("DNS", "local route")
 		}
 
 		return rsp
+	}
+
+	if h.allDNS {
+		nsList := sys.LGetOriginalDNS()
+
+		if len(nsList) > 0 {
+			cli := new(dns.Client)
+			addr := nsList[0] + ":53"
+
+			res, _, err := cli.ExchangeContext(ctx, req, addr)
+			if err != nil {
+				slog.Error("handle local dns req", append([]any{"server", addr, "error", err}, log.DNSAttrs(req)...)...)
+			}
+
+			return res
+		}
 	}
 
 	return req

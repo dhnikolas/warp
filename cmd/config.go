@@ -6,11 +6,9 @@ import (
 	"os"
 	"os/user"
 	"reflect"
-	"strings"
 
 	"gopkg.in/yaml.v2"
 
-	"github.com/merzzzl/warp/internal/protocol/local"
 	"github.com/merzzzl/warp/internal/protocol/socks5"
 	"github.com/merzzzl/warp/internal/protocol/ssh"
 	"github.com/merzzzl/warp/internal/protocol/wg"
@@ -20,7 +18,6 @@ import (
 var errInvalidConfig = errors.New("invalid config of protocols")
 
 type ConfigProtocol struct {
-	Local     *local.Config  `yaml:"local"`
 	SSH       *ssh.Config    `yaml:"ssh"`
 	SOCKS5    *socks5.Config `yaml:"socks5"`
 	WireGuard *wg.Config     `yaml:"wireguard"`
@@ -29,9 +26,9 @@ type ConfigProtocol struct {
 type Config struct {
 	Tunnel    *service.Config  `yaml:"tunnel"`
 	Protocols []ConfigProtocol `yaml:"protocols"`
+	ipv6      bool             `yaml:"ipv6"`
 	verbose   bool
 	debug     bool
-	fun       bool
 }
 
 func loadConfig() (*Config, error) {
@@ -46,7 +43,6 @@ func loadConfig() (*Config, error) {
 
 	flag.BoolVar(&cfg.verbose, "verbose", false, "enable verbose logging (default: disabled)")
 	flag.BoolVar(&cfg.debug, "debug", false, "enable debug logging (default: disabled)")
-	flag.BoolVar(&cfg.fun, "fun", false, "magic!")
 	flag.Parse()
 
 	file, err := os.ReadFile(usr.HomeDir + "/" + ".warp.yaml")
@@ -60,16 +56,6 @@ func loadConfig() (*Config, error) {
 
 	if !cfg.validate() {
 		return nil, errInvalidConfig
-	}
-
-	for _, pConfig := range cfg.Protocols {
-		if pConfig.SSH != nil {
-			if strings.Contains(pConfig.SSH.User, "radik") {
-				cfg.fun = !cfg.fun
-
-				break
-			}
-		}
 	}
 
 	return &cfg, nil

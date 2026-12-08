@@ -3,41 +3,45 @@ package network
 import (
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/merzzzl/warp/internal/utils/log"
 )
 
 type Pipe struct {
-	tag      string
 	protocol atomic.Uint32
 	addr1    net.Addr
 	addr2    net.Addr
 	openAt   time.Time
-	rx       atomic.Uint32
-	tx       atomic.Uint32
+}
+
+type PipeGroup struct {
+	Tag       string
+	Protocol  string
+	Dest      net.Addr
+	OpenAt    time.Time
+	OpenCount int
 }
 
 var openPipes = sync.Map{}
 
-func Transfer(tag string, conn1, conn2 net.Conn) {
+func Transfer(conn1, conn2 net.Conn) {
 	var wg sync.WaitGroup
 
 	wg.Add(2)
 
-	pipe, end := open(tag, conn1.LocalAddr(), conn1.RemoteAddr())
+	pipe, end := open(conn1.LocalAddr(), conn1.RemoteAddr())
 	defer end()
 
 	go func() {
 		defer wg.Done()
 
-		err := universalCopy(&pipe.tx, &pipe.protocol, conn1, conn2)
+		err := universalCopy(&pipe.protocol, conn1, conn2)
 		if err != nil {
 			if _, ok := err.(net.Error); !ok {
-				log.Warn().Err(err).Msg(tag, "failed to read data")
+				slog.Warn("failed to read data", "error", err)
 			}
 		}
 		_ = conn2.Close()
@@ -46,10 +50,10 @@ func Transfer(tag string, conn1, conn2 net.Conn) {
 	go func() {
 		defer wg.Done()
 
-		err := universalCopy(&pipe.rx, nil, conn2, conn1)
+		err := universalCopy(nil, conn2, conn1)
 		if err != nil {
 			if _, ok := err.(net.Error); !ok {
-				log.Warn().Err(err).Msg(tag, "failed to write data")
+				slog.Warn("failed to write data", "error", err)
 			}
 		}
 		_ = conn1.Close()
@@ -58,9 +62,8 @@ func Transfer(tag string, conn1, conn2 net.Conn) {
 	wg.Wait()
 }
 
-func open(tag string, addr1, addr2 net.Addr) (*Pipe, func()) {
+func open(addr1, addr2 net.Addr) (*Pipe, func()) {
 	p := Pipe{
-		tag:    tag,
 		addr1:  addr1,
 		addr2:  addr2,
 		openAt: time.Now(),
@@ -73,8 +76,8 @@ func open(tag string, addr1, addr2 net.Addr) (*Pipe, func()) {
 	}
 }
 
-func List() []*Pipe {
-	list := make([]*Pipe, 0)
+func List() []*PipeGroup {
+	list := make(map[string]*PipeGroup)
 
 	openPipes.Range(func(k, _ any) bool {
 		p, ok := k.(*Pipe)
@@ -82,45 +85,37 @@ func List() []*Pipe {
 			return true
 		}
 
-		list = append(list, p)
+		key := p.addr1.String()
+		pgr := &PipeGroup{}
+
+		if v, ok := list[key]; ok {
+			pgr = v
+		} else {
+			pgr.Dest = p.addr1
+			pgr.OpenCount = 1
+			pgr.Protocol = protocols[p.protocol.Load()]
+		}
+
+		pgr.OpenCount++
+
+		if p.openAt.Before(pgr.OpenAt) {
+			pgr.OpenAt = p.openAt
+		}
+
+		list[key] = pgr
 
 		return true
 	})
 
-	return list
+	groups := make([]*PipeGroup, 0, len(list))
+	for _, v := range list {
+		groups = append(groups, v)
+	}
+
+	return groups
 }
 
-func (p *Pipe) Network() string {
-	return p.addr1.Network()
-}
-
-func (p *Pipe) Tag() string {
-	return p.tag
-}
-
-func (p *Pipe) From() string {
-	return p.addr2.String()
-}
-
-func (p *Pipe) To() string {
-	return p.addr1.String()
-}
-
-func (p *Pipe) Protocol() string {
-	id := p.protocol.Load()
-
-	return protocols[id]
-}
-
-func (p *Pipe) OpenAt() time.Time {
-	return p.openAt
-}
-
-func (p *Pipe) TxRx() (uint32, uint32) {
-	return p.tx.Load(), p.rx.Load()
-}
-
-func universalCopy(txrx, proto *atomic.Uint32, conn1, conn2 net.Conn) error {
+func universalCopy(proto *atomic.Uint32, conn1, conn2 net.Conn) error {
 	buf := make([]byte, 32*1024)
 	protoDetected := false
 
@@ -150,7 +145,5 @@ func universalCopy(txrx, proto *atomic.Uint32, conn1, conn2 net.Conn) error {
 		if writeErr != nil {
 			return writeErr
 		}
-
-		txrx.Add(1)
 	}
 }
